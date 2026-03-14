@@ -1,0 +1,814 @@
+"""
+Zip-based EPUB exporter for Lingua.
+By directly manipulating the EPUB archive as a ZIP file, we preserve all original
+CSS, font configurations, and structural metadata that ebooklib often breaks.
+"""
+
+import os
+import zipfile
+import shutil
+import logging
+import subprocess
+from lxml import etree
+import tempfile
+import re
+
+from lingua.core.element import get_page_elements, get_element_handler
+from lingua.core.config import get_config
+from lingua.core.cache import get_cache
+from lingua.core.utils import uid
+from lingua.core.translation import get_engine_class, get_translator
+
+log = logging.getLogger('lingua.export')
+
+# Attempt to import recommended libraries for native export
+try:
+    from docx import Document
+    DOCX_AVAILABLE = True
+except ImportError:
+    DOCX_AVAILABLE = False
+
+try:
+    from weasyprint import HTML
+    PDF_AVAILABLE = True
+except ImportError:
+    PDF_AVAILABLE = False
+
+try:
+    # Based on user's suggestion for modern non-intrusive EPUB modification
+    from epublib import EPUB
+    EPUB_AVAILABLE = True
+except ImportError:
+    EPUB_AVAILABLE = False
+
+
+class ZipEpubBuilder:
+    def __init__(self, original_epub_path, output_epub_path, cache, config=None):
+        self.original_epub_path = original_epub_path
+        self.output_epub_path = output_epub_path
+        self.cache = cache
+        self.config = config or get_config()
+
+        self.source_lang = self.config.get('source_lang', 'Auto')
+        self.target_lang = self.config.get('target_lang', 'Romanian')
+        self.chunking_method = self.config.get('chunking_method', 'standard')
+        
+    def _get_element_handler_with_position(self, position):
+        import logging
+        _log = logging.getLogger('lingua.export')
+        
+        # USE CACHE INFO: Retrieve exact settings used during translation
+        chunking_method = (self.cache.get_info('chunking_method') 
+                          or self.config.get('chunking_method', 'standard'))
+        merge_length = self.cache.get_info('merge_length')
+        engine_name = (self.cache.get_info('engine_name') 
+                       or self.config.get('translate_engine', 'Google(Free)New'))
+        
+        print(f"DIAG HANDLER: engine={engine_name}, chunking={chunking_method}, position={position}", flush=True)
+        
+        engine_class = get_engine_class(engine_name)
+        translator = get_translator(engine_class)
+        
+        # Create handler using the session's chunking method
+        handler = get_element_handler(
+            translator.placeholder, translator.separator, 'ltr', 
+            chunking_method, config=self.config)
+        
+        # Force the resolved position into the handler
+        handler.position = position
+        
+        if merge_length:
+            try:
+                handler.set_merge_length(int(merge_length))
+            except:
+                pass
+            
+        handler.set_translation_lang(
+            translator.get_iso639_target_code(self.target_lang))
+        
+        print(f"DIAG HANDLER: type={type(handler).__name__}, position='{handler.position}'", flush=True)
+        return handler
+
+    def _align_chunk_translation(self, paragraph, target_elements):
+        """Distributes a paragraph translation across multiple target elements."""
+        sep = self.cache.get_info("separator") or "\n\n"
+        trans = (paragraph.translation or "").strip()
+        trans_parts = [x.strip() for x in trans.split(sep) if x.strip()]
+
+        if not target_elements:
+            return []
+        
+        if len(target_elements) == 1:
+            return [(target_elements[0], trans)]
+
+        # Basic alignment: 1-to-1 mapping or merge remaining
+        if len(trans_parts) == len(target_elements):
+            return list(zip(target_elements, trans_parts))
+
+        if len(trans_parts) < len(target_elements):
+            # Pad with empty translations
+            trans_parts += [""] * (len(target_elements) - len(trans_parts))
+            return list(zip(target_elements, trans_parts))
+
+        # More translations than elements: merge the extra ones into the last element
+        merged_last = sep.join(trans_parts[len(target_elements)-1:])
+        final_parts = trans_parts[:len(target_elements)-1] + [merged_last]
+        return list(zip(target_elements, final_parts))
+
+    def build(self, progress_callback=None):
+        """Build the translated EPUB."""
+        import logging
+        import re
+        _log = logging.getLogger('lingua.export')
+        
+        print("DIAG VERSION: 1.2 (Placeholder Clean + Structural UID Support)", flush=True)
+
+        if not self.cache:
+            log.error("No cache provided to ZipEpubBuilder")
+            raise ValueError("Cache is required for export")
+
+        # Resolve position WITHOUT modifying global config
+        position = (self.cache.get_info('translation_position') 
+                    or self.config.get('translation_position', 'below'))
+        
+        position_alias = {'before': 'above', 'after': 'below', 'replace': 'only'}
+        position = position_alias.get(position, position)
+        
+        print(f"DIAG BUILD: position='{position}'", flush=True)
+        
+        if progress_callback:
+            progress_callback(0, "Pregătire fișier export...")
+
+        shutil.copy2(self.original_epub_path, self.output_epub_path)
+        
+        # Get paragraphs from CACHE
+        paragraphs = self.cache.all_paragraphs(include_ignored=True)
+        
+        # --- DIAGNOSTIC RAW ---
+        print(f"DIAG RAW: Total paragraphs={len(paragraphs)}", flush=True)
+        for i, p in enumerate(paragraphs[:3]):
+            print(f"DIAG RAW p[{i}].original = {repr(p.original[:150])}", flush=True)
+            print(f"DIAG RAW p[{i}].translation = {repr((p.translation or '')[:80])}", flush=True)
+        # ----------------------
+
+        from lingua.core.conversion import extract_epub_pages
+        from lingua.core.element import (
+            make_element_uid, EXTRACTOR_VERSION, get_metadata_elements, get_toc_elements
+        )
+        pages, spine_hrefs, book = extract_epub_pages(self.original_epub_path)
+        spine_order = spine_hrefs if self.config.get('use_spine_order', False) else None
+        
+        # Resolve extraction flags from cache
+        smart_html_merge = self.cache.get_info('smart_html_merge') == 'True'
+        if not smart_html_merge:
+            smart_html_merge = self.config.get('smart_html_merge', False)
+
+        # 1. Fresh extraction for UID-based matching
+        all_elements = list(get_page_elements(
+            pages, spine_order, config=self.config, smart_html_merge=smart_html_merge))
+        
+        # Add metadata and TOC to the element list for UID generation consistency
+        try:
+            meta_els = get_metadata_elements(book.metadata, config=self.config)
+            all_elements.extend(meta_els)
+        except Exception as e:
+            print(f"DIAG BUILD: Metadata extraction skip: {e}", flush=True)
+
+        try:
+            toc_els = get_toc_elements(book.toc, config=self.config)
+            all_elements.extend(toc_els)
+        except Exception as e:
+            print(f"DIAG BUILD: TOC extraction skip: {e}", flush=True)
+
+        # 2. Build UID Lookup Map
+        uid_lookup = {}
+        for eid, element in enumerate(all_elements):
+            uid = make_element_uid(
+                getattr(element, 'page_id', 'epub'),
+                eid,
+                element.get_name(),
+                element.get_attributes()
+            )
+            uid_lookup[uid] = element
+
+        # 3. Apply translations by UID
+        applied_by_uid = 0
+        unmatched_uids = 0
+        
+        # Fingerprint check for stability warning
+        cached_ver = self.cache.get_info('extractor_version')
+        if cached_ver and cached_ver != EXTRACTOR_VERSION:
+            print(f"DIAG BUILD: WARNING! Extractor version mismatch ({cached_ver} vs {EXTRACTOR_VERSION}).", flush=True)
+
+        for p in paragraphs:
+            if not p.translation:
+                continue
+            
+            targets = []
+            if p.element_uid and p.element_uid in uid_lookup:
+                targets = [uid_lookup[p.element_uid]]
+            elif p.member_uids:
+                targets = [uid_lookup[u] for u in p.member_uids if u in uid_lookup]
+            
+            if targets:
+                aligned = self._align_chunk_translation(p, targets)
+                for el, trans in aligned:
+                    el.set_position(position)
+                    el.add_translation(trans)
+                    applied_by_uid += 1
+            elif p.element_uid or p.member_uids:
+                unmatched_uids += 1
+
+        print(f"DIAG BUILD: Applied {applied_by_uid} translations by structural UID (unmatched={unmatched_uids})", flush=True)
+
+        # 4. Fallback: Legacy placeholder matching if UID mapping failed or was incomplete
+        trans_by_pid = {}
+        placeholder_re = re.compile(r'\{\{(id_\d+)\}\}|\[\[(id_\d+)\]\]')
+        
+        for p in paragraphs:
+            m = placeholder_re.search(p.original or '')
+            if m:
+                pid = m.group(1) or m.group(2)
+                trans = p.translation or ""
+                trans = placeholder_re.sub('', trans).strip()
+                trans_by_pid[pid] = trans
+
+        print(f"DIAG BUILD: Built trans_by_pid with {len(trans_by_pid)} entries for fallback", flush=True)
+        if trans_by_pid:
+            sample_pid = next(iter(trans_by_pid))
+            print(f"DIAG BUILD: Sample map: {sample_pid} -> {repr(trans_by_pid[sample_pid][:60])}", flush=True)
+
+        # NS for XHTML spans
+        XHTML_NS = "{http://www.w3.org/1999/xhtml}"
+        
+        # LEGACY FALLBACK Matcher
+        replaced_text = 0
+        replaced_tail = 0
+        if applied_by_uid == 0:
+            print("DIAG XML: UID mapping applied 0 or was disabled, using legacy placeholder matching...", flush=True)
+            for page in pages:
+                if page.data is None: continue
+                # Iterate through all elements in the page
+                for elem in page.data.iter():
+                    # --- Match in .text ---
+                    if elem.text:
+                        m = placeholder_re.search(elem.text)
+                        if m:
+                            pid = m.group(1) or m.group(2)
+                            translation = trans_by_pid.get(pid)
+                            if translation:
+                                clean_orig = placeholder_re.sub('', elem.text).strip()
+                                if position in ('only', 'replace'):
+                                    elem.text = translation
+                                elif position == 'below':
+                                    elem.text = clean_orig
+                                    span = etree.SubElement(elem, f"{XHTML_NS}span")
+                                    span.text = ' ' + translation
+                                    span.tail = ''
+                                elif position == 'above':
+                                    elem.text = translation + ' '
+                                    span = etree.SubElement(elem, f"{XHTML_NS}span")
+                                    span.text = clean_orig
+                                replaced_text += 1
+                    
+                    # --- Match in .tail ---
+                    if elem.tail:
+                        m = placeholder_re.search(elem.tail)
+                        if m:
+                            pid = m.group(1) or m.group(2)
+                            translation = trans_by_pid.get(pid)
+                            if translation:
+                                clean_orig = placeholder_re.sub('', elem.tail).strip()
+                                if position in ('only', 'replace'):
+                                    elem.tail = translation
+                                elif position == 'below':
+                                    elem.tail = clean_orig + ' ' + translation
+                                elif position == 'above':
+                                    elem.tail = translation + ' ' + clean_orig
+                                replaced_tail += 1
+                            
+        print(f"DIAG BUILD: Final replacements: text={replaced_text}, tail={replaced_tail}", flush=True)
+
+        # Verifică și primul page.data direct
+        if pages and pages[0].data is not None:
+            import io
+            first_content = etree.tostring(pages[0].data, encoding='unicode')
+            log.info(f"DEBUG: pages[0].data after add_translations (first 300 chars): {first_content[:300]}")
+        
+        with tempfile.TemporaryDirectory() as temp_dir:
+            # Extract everything first
+            with zipfile.ZipFile(self.original_epub_path, 'r') as zin:
+                zin.extractall(temp_dir)
+            
+            # Write modified pages back to the temp directory
+            for page in pages:
+                if page.data is not None:
+                    # page.href is the path relative to the root inside the EPUB
+                    # which is usually inside an OEBPS folder, ebooklib uses get_name()
+                    file_path = os.path.join(temp_dir, page.href)
+                    
+                    # Ensure directory exists (though extractall should have created it)
+                    os.makedirs(os.path.dirname(file_path), exist_ok=True)
+                    
+                    try:
+                        content = etree.tostring(
+                            page.data, encoding='utf-8', method='xml', xml_declaration=True)
+                        with open(file_path, 'wb') as f:
+                            f.write(content)
+                    except Exception as e:
+                        log.error(f'Failed to rewrite modified page {page.href}: {e}')
+
+            # --- Translate Metadata (OPF) ---
+            opf_file = None
+            for root_dir, _, files in os.walk(temp_dir):
+                for f in files:
+                    if f.endswith('.opf'):
+                        opf_file = os.path.join(root_dir, f)
+                        break
+            
+            if opf_file:
+                try:
+                    tree = etree.parse(opf_file)
+                    xml_root = tree.getroot()
+                    ns = {'dc': 'http://purl.org/dc/elements/1.1/', 'opf': 'http://www.idpf.org/2007/opf'}
+                    
+                    # Update Title, Description, Subject, Creator
+                    for tag in ['title', 'description', 'subject', 'creator']:
+                        for el in xml_root.xpath(f'//dc:{tag}', namespaces=ns):
+                            if el.text:
+                                text_raw = el.text.strip()
+                                # Try placeholder matching first
+                                m = placeholder_re.search(text_raw)
+                                if m:
+                                    pid = m.group(1) or m.group(2)
+                                    translation = trans_by_pid.get(pid)
+                                    if translation:
+                                        el.text = translation
+                                        continue
+
+                                # Fallback to text matching
+                                text_clean = placeholder_re.sub('', text_raw).strip()
+                                for p in paragraphs:
+                                    if p.original.strip() == text_clean and p.translation:
+                                        el.text = p.translation
+                                        break
+                                    elif p.original.replace('\n', ' ').strip() == text_clean.replace('\n', ' ') and p.translation:
+                                        el.text = p.translation
+                                        break
+                    
+                    tree.write(opf_file, encoding='utf-8', xml_declaration=True, method='xml')
+                except Exception as meta_err:
+                    log.error(f"Failed to translate meta OPF: {meta_err}")
+
+            # --- Translate TOC (NCX) ---
+            ncx_file = None
+            for root_dir, _, files in os.walk(temp_dir):
+                for f in files:
+                    if f.endswith('.ncx'):
+                        ncx_file = os.path.join(root_dir, f)
+                        break
+            
+            if ncx_file:
+                try:
+                    tree = etree.parse(ncx_file)
+                    xml_root = tree.getroot()
+                    # NCX usually has a default namespace we must handle
+                    ncx_ns = xml_root.nsmap.get(None) or 'http://www.daisy.org/z3986/2005/ncx/'
+                    ns_ncx = {'ncx': ncx_ns}
+                    
+                    for text_el in xml_root.xpath('//ncx:text', namespaces=ns_ncx):
+                        if text_el.text:
+                            text_raw = text_el.text.strip()
+                            # Try placeholder matching first
+                            m = placeholder_re.search(text_raw)
+                            if m:
+                                pid = m.group(1) or m.group(2)
+                                translation = trans_by_pid.get(pid)
+                                if translation:
+                                    text_el.text = translation
+                                    continue
+
+                            # Fallback to text matching
+                            text_clean = placeholder_re.sub('', text_raw).strip()
+                            for p in paragraphs:
+                                if p.original.strip() == text_clean and p.translation:
+                                    text_el.text = p.translation
+                                    break
+                    
+                    tree.write(ncx_file, encoding='utf-8', xml_declaration=True, method='xml')
+                except Exception as toc_err:
+                    log.error(f"Failed to translate TOC NCX: {toc_err}")
+
+            if progress_callback:
+                progress_callback(90, "Împachetare rețetă originală EPUB...")
+
+            # Re-zip keeping the standard epub mimetype requirements
+            # 1. mimetype must be the first file, and uncompressed
+            with zipfile.ZipFile(self.output_epub_path, 'w') as zout:
+                mimetype_path = os.path.join(temp_dir, 'mimetype')
+                if os.path.exists(mimetype_path):
+                    zout.write(mimetype_path, 'mimetype', compress_type=zipfile.ZIP_STORED)
+                
+                # 2. Add the rest
+                for root, dirs, files in os.walk(temp_dir):
+                    for file in files:
+                        if file == 'mimetype' and root == temp_dir:
+                            continue
+                        
+                        file_path = os.path.join(root, file)
+                        arcname = os.path.relpath(file_path, temp_dir)
+                        # Make sure slashes are correct for EPUB spec
+                        arcname = arcname.replace('\\', '/')
+                        zout.write(file_path, arcname, compress_type=zipfile.ZIP_DEFLATED)
+
+        if progress_callback:
+            progress_callback(100, "Export Finalizat!")
+        
+        return self.output_epub_path
+
+class TextBuilder:
+    def __init__(self, cache, output_path, config=None):
+        self.cache = cache
+        self.output_path = output_path
+        self.config = config or get_config()
+
+    def build(self, progress_callback=None):
+        if progress_callback:
+            progress_callback(10, "Extreagere traduceri din cache...")
+            
+        paragraphs = self.cache.all_paragraphs(include_ignored=False)
+        total_rows = len(paragraphs)
+        
+        content = []
+        for i, p in enumerate(paragraphs):
+            if p.translation:
+                # Strip placeholders like [[id_00001]] or {{id_00001}}
+                try:
+                    clean_text = re.sub(r'\[\[id_\d+\]\]', '', p.translation)
+                    clean_text = re.sub(r'\{\{id_\d+\}\}', '', clean_text).strip()
+                    content.append(clean_text)
+                except Exception as e:
+                    print(f"DEBUG EXPORT: Regex error on paragraph {i}: {e}")
+            elif not p.ignored:
+                # Fallback to original if no translation
+                content.append(p.original or "")
+            
+            if progress_callback and i % 10 == 0:
+                pct = 10 + int((i / total_rows) * 80)
+                progress_callback(pct, f"Procesare segment {i}/{total_rows}...")
+        
+        print(f"DEBUG EXPORT: Writing {len(content)} translated segments to {self.output_path}")
+        if progress_callback:
+            progress_callback(95, "Salvare fișier text...")
+            
+        with open(self.output_path, 'w', encoding='utf-8') as f:
+            f.write('\n\n'.join(content))
+
+        print(f"DEBUG EXPORT: TextBuilder.build finished successfully.")
+        if progress_callback:
+            progress_callback(100, "Export TXT Finalizat!")
+        return self.output_path
+
+class SrtBuilder:
+    def __init__(self, cache, output_path, config=None):
+        self.cache = cache
+        self.output_path = output_path
+        self.config = config or get_config()
+
+    def build(self, progress_callback=None):
+        if progress_callback:
+            progress_callback(30, "Exporting SRT...")
+            
+        paragraphs = self.cache.all_paragraphs(include_ignored=False)
+        total_rows = len(paragraphs)
+        
+        entries = []
+        for i, p in enumerate(paragraphs):
+            if p.translation:
+                # Strip placeholders first
+                try:
+                    clean_trans = re.sub(r'\[\[id_\d+\]\]', '', p.translation)
+                    clean_trans = re.sub(r'\{\{id_\d+\}\}', '', clean_trans).strip()
+                    
+                    if p.raw and p.original:
+                        block = p.raw.replace(p.original, clean_trans)
+                        entries.append(block)
+                    else:
+                        entries.append(clean_trans) # Fallback
+                except Exception as e:
+                    print(f"DEBUG EXPORT: Regex error on SRT segment {i}: {e}")
+            else:
+                entries.append(p.raw or "")
+            
+            if progress_callback and i % 5 == 0:
+                pct = 10 + int((i / total_rows) * 80)
+                progress_callback(pct, f"Procesare subtitrare {i}/{total_rows}...")
+
+        print(f"DEBUG EXPORT: Writing {len(entries)} SRT blocks to {self.output_path}")
+        if progress_callback:
+            progress_callback(95, "Salvare fișier SRT...")
+            
+        with open(self.output_path, 'w', encoding='utf-8') as f:
+            f.write('\n\n'.join(entries))
+
+        print(f"DEBUG EXPORT: SrtBuilder.build finished successfully.")
+        if progress_callback:
+            progress_callback(100, "Export SRT Finalizat!")
+        return self.output_path
+
+class CalibreBuilder:
+    """Uses Calibre's ebook-convert CLI to convert a translated EPUB to various formats."""
+    
+    CALIBRE_PATH = r"C:\Program Files\Calibre2\ebook-convert.exe"
+
+    def __init__(self, original_path, output_path, cache, format="DOCX", config=None):
+        self.original_path = original_path
+        self.output_path = output_path
+        self.cache = cache
+        self.format = format
+        self.config = config or get_config()
+
+    def build(self, progress_callback=None):
+        if not os.path.exists(self.CALIBRE_PATH):
+            raise FileNotFoundError(f"Calibre was not found at {self.CALIBRE_PATH}. Please install Calibre to use {self.format.upper()} export.")
+
+        # 1. First, build a translated EPUB as source for Calibre
+        if progress_callback:
+            progress_callback(10, f"Pregătire document pentru conversie {self.format.upper()}...")
+            
+        temp_epub = os.path.join(tempfile.gettempdir(), f"lingua_temp_{os.path.basename(self.original_path)}")
+        
+        try:
+            epub_builder = ZipEpubBuilder(self.original_path, temp_epub, self.cache, config=self.config)
+            epub_builder.build(progress_callback=lambda pct, msg: progress_callback(int(pct * 0.5), msg) if progress_callback else None)
+            
+            # 2. Convert using CLI
+            if progress_callback:
+                progress_callback(60, f"Conversie Calibre către {self.format.upper()} (vă rugăm așteptați)...")
+            
+            cmd = [self.CALIBRE_PATH, temp_epub, self.output_path]
+            
+            if self.format == 'pdf':
+                # Simplify for debugging: remove templates
+                cmd.extend(['--paper-size', 'a4', '--pdf-default-font-size', '12'])
+
+            print(f"DEBUG EXPORT: Launching Calibre (isolated)...")
+            import sys; sys.stdout.flush()
+            
+            # Use a log file instead of memory capture to prevent buffer-related crashes
+            log_path = os.path.join(tempfile.gettempdir(), f"calibre_log_{uid(self.output_path)}.txt")
+            
+            with open(log_path, 'w', encoding='utf-8', errors='replace') as log_file:
+                print(f"DEBUG EXPORT: Command: {' '.join(cmd)}")
+                sys.stdout.flush()
+                
+                # Use shell=True and direct redirection to avoid memory buffering in Python
+                process = subprocess.Popen(
+                    cmd, 
+                    stdout=log_file, 
+                    stderr=subprocess.STDOUT,
+                    shell=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+                )
+                
+                print(f"DEBUG EXPORT: Calibre process started (PID: {process.pid}). Waiting...")
+                sys.stdout.flush()
+                
+                return_code = process.wait()
+            
+            if return_code != 0:
+                with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
+                    err_msg = f.read()
+                print(f"DEBUG EXPORT: Calibre FAILED with code {return_code}")
+                print(f"DEBUG EXPORT: Log content: {err_msg[:500]}...")
+                sys.stdout.flush()
+                raise RuntimeError(f"Calibre conversion failed (code {return_code}). Check logs.")
+                
+            print(f"DEBUG EXPORT: Calibre conversion finished successfully.")
+            import sys; sys.stdout.flush()
+            
+            try: os.remove(log_path)
+            except: pass
+            
+        finally:
+            if os.path.exists(temp_epub):
+                try: os.remove(temp_epub)
+                except: pass
+
+        if progress_callback:
+            progress_callback(100, f"Export {self.format.upper()} Finalizat!")
+        return self.output_path
+
+class NativeBuilder:
+    """
+    Experimental exporter that removes dependencies on Calibre for common formats.
+    Uses epublib, python-docx, and WeasyPrint.
+    """
+    FORMAT_HANDLERS = {
+        "DOCX": "_build_docx",
+        "PDF":  "_build_pdf",
+        "EPUB": "_build_epub",
+        "TXT":  "_build_txt",
+    }
+
+    def __init__(self, original_path: str, output_path: str, cache, format: str = "DOCX", config=None):
+        self.original_path = original_path
+        self.output_path = output_path
+        self.cache = cache
+        self.format = format.upper()
+        self.config = config or get_config()
+
+    def _get_element_handler(self):
+        # 1. Structural settings (Cache wins)
+        chunking_method = self.cache.get_info('chunking_method') or self.config.get('chunking_method', 'standard')
+        merge_length = self.cache.get_info('merge_length')
+        engine_name = self.cache.get_info('engine_name') or self.config.get('translate_engine', 'Google(Free)New')
+        
+        # 2. Visual settings (UI wins)
+        position = self.config.get('translation_position') or self.cache.get_info('translation_position') or 'below'
+        position_alias = {'before': 'above', 'after': 'below', 'replace': 'only'}
+        position = position_alias.get(position, position)
+        
+        if merge_length:
+            try: merge_length = int(merge_length)
+            except: merge_length = None
+
+        engine_class = get_engine_class(engine_name)
+        translator = get_translator(engine_class)
+        
+        log.info(f"DEBUG EXPORT: NativeBuilder settings - Engine={engine_name} (Cache), Position={position} (UI)")
+        
+        handler = get_element_handler(
+            translator.placeholder, translator.separator, 'ltr', chunking_method, config=self.config)
+        
+        # Override with the resolved position
+        handler.position = position
+        
+        if merge_length and hasattr(handler, 'merge_length'):
+            handler.merge_length = merge_length
+
+        handler.set_translation_lang(
+            translator.get_iso639_target_code(self.config.get('target_lang', 'Romanian')))
+        return handler
+
+    def build(self, progress_callback=None):
+        handler_name = self.FORMAT_HANDLERS.get(self.format)
+        if not handler_name:
+            raise ValueError(f"Format {self.format} not supported natively.")
+        
+        handler = getattr(self, handler_name, None)
+        if not handler:
+             raise NotImplementedError(f"Handler {handler_name} not implemented.")
+             
+        return handler(progress_callback)
+
+    def _build_docx(self, progress_callback=None):
+        if not DOCX_AVAILABLE:
+            raise ImportError("Librăria 'python-docx' nu este instalată. Vă rugăm să rulați 'pip install python-docx'.")
+            
+        doc = Document()
+        handler = self._get_element_handler()
+        position = handler.position
+        paragraphs = self.cache.all_paragraphs(include_ignored=False)
+        total = len(paragraphs)
+        
+        found_translations = 0
+        for i, p in enumerate(paragraphs):
+            # Use handler to align/split merged paragraphs correctly
+            aligned = handler.align_paragraph(p)
+            for orig, trans in aligned:
+                # Cleanup markers
+                clean_trans = re.sub(r'\[\[id_\d+\]\]', '', trans or "")
+                clean_trans = re.sub(r'{{id_\d+}}', '', clean_trans).strip()
+                
+                if trans: found_translations += 1
+
+                if position == 'above' and clean_trans:
+                    doc.add_paragraph(clean_trans)
+                    doc.add_paragraph(orig)
+                elif position == 'below' and clean_trans:
+                    doc.add_paragraph(orig)
+                    doc.add_paragraph(clean_trans)
+                else: # 'only/replace'
+                    doc.add_paragraph(clean_trans or orig)
+            
+            if progress_callback and i % 10 == 0:
+                progress_callback(int(i / total * 100), f"Scriere DOCX... {i}/{total}")
+        
+        log.info(f"DEBUG EXPORT: DOCX finished. Found {found_translations} segments with translations.")
+        
+        doc.save(self.output_path)
+        log.info(f"DOCX salvat la {self.output_path}")
+        return self.output_path
+
+    def _build_pdf(self, progress_callback=None):
+        if not PDF_AVAILABLE:
+             raise ImportError("Librăria 'WeasyPrint' nu este instalată. Vă rugăm să rulați 'pip install weasyprint'.")
+             
+        # Construct HTML from translations
+        html_parts = [
+            "<!DOCTYPE html>",
+            "<html>",
+            "<head>",
+            "<style>",
+            "body { font-family: sans-serif; line-height: 1.6; margin: 2cm; }",
+            "p { margin-bottom: 1em; text-align: justify; }",
+            "</style>",
+            "</head>",
+            "<body>"
+        ]
+        
+        handler = self._get_element_handler()
+        position = handler.position
+        paragraphs = self.cache.all_paragraphs(include_ignored=False)
+        for p in paragraphs:
+            aligned = handler.align_paragraph(p)
+            for orig, trans in aligned:
+                text_orig = (orig or "").replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+                
+                clean_trans = re.sub(r'\[\[id_\d+\]\]', '', trans or "")
+                clean_trans = re.sub(r'{{id_\d+}}', '', clean_trans).strip()
+                text_trans = clean_trans.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+
+                if position == 'above' and clean_trans:
+                    html_parts.append(f"<p class='translation'>{text_trans}</p>")
+                    html_parts.append(f"<p class='original'>{text_orig}</p>")
+                elif position == 'below' and clean_trans:
+                    html_parts.append(f"<p class='original'>{text_orig}</p>")
+                    html_parts.append(f"<p class='translation'>{text_trans}</p>")
+                else:
+                    html_parts.append(f"<p>{text_trans or text_orig}</p>")
+            
+        html_parts.append("</body></html>")
+        
+        if progress_callback:
+            progress_callback(50, "Generare PDF din HTML...")
+            
+        HTML(string="\n".join(html_parts)).write_pdf(self.output_path)
+        
+        if progress_callback:
+            progress_callback(100, "Export PDF Finalizat!")
+            
+        log.info(f"PDF salvat la {self.output_path}")
+        return self.output_path
+
+    def _build_epub(self, progress_callback=None):
+        if not EPUB_AVAILABLE:
+             # Fallback to local warning
+             log.warning("epublib nu a fost găsit. Se recomandă instalarea pentru export nativ robust.")
+             raise ImportError("Librăria 'epublib' este necesară pentru modificarea nativă EPUB.")
+
+        if progress_callback:
+            progress_callback(10, "Deschidere EPUB pentru modificare non-intruzivă...")
+
+        with EPUB(self.original_path) as book:
+            docs = list(book.documents)
+            total_docs = len(docs)
+            
+            translations = {p.original.strip(): p.translation for p in self.cache.all_paragraphs() if p.translation}
+
+            position = self.config.get('translation_position', 'only')
+            # Handle both internal and UI aliases
+            position_alias = {'before': 'above', 'after': 'below', 'replace': 'only'}
+            position = position_alias.get(position, position)
+
+            for idx, doc in enumerate(docs):
+                if progress_callback:
+                    progress_callback(20 + int(idx / total_docs * 70), f"Procesare {doc.href}...")
+                
+                # Directly manipulate the BeautifulSoup object provided by epublib
+                for p_tag in doc.soup.find_all(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']):
+                    original_text = p_tag.get_text().strip()
+                    if original_text in translations:
+                        translation = translations[original_text]
+                        if position == 'above':
+                            new_tag = doc.soup.new_tag(p_tag.name)
+                            new_tag.string = translation
+                            new_tag['class'] = 'translation'
+                            p_tag.insert_before(new_tag)
+                        elif position == 'below':
+                            new_tag = doc.soup.new_tag(p_tag.name)
+                            new_tag.string = translation
+                            new_tag['class'] = 'translation'
+                            p_tag.insert_after(new_tag)
+                        else: # only/replace
+                            p_tag.string = translation
+            
+            book.update()
+            book.write(self.output_path)
+            
+        if progress_callback:
+            progress_callback(100, "Export EPUB Nativ Finalizat!")
+            
+        return self.output_path
+
+    def _build_txt(self, progress_callback=None):
+        paragraphs = self.cache.all_paragraphs(include_ignored=False)
+        content = [p.translation or p.original or "" for p in paragraphs]
+        
+        with open(self.output_path, 'w', encoding='utf-8') as f:
+            f.write('\n\n'.join(content))
+        
+        if progress_callback:
+            progress_callback(100, "Export TXT Finalizat!")
+        return self.output_path
